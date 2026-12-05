@@ -424,33 +424,37 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         self.rested(now);
-        let mut found = None;
-        // The fullest block with room first ([`fullest_first`]), else the
-        // first one with room.
-        let mut order: Vec<usize> = (0..self.blocks.len()).collect();
-        if fullest_first() {
-            order.sort_by_key(|&i| std::cmp::Reverse(self.blocks[i].as_ref().map_or(0, |b| b.held)));
-        }
-        for i in order {
-            if let Some(block) = self.blocks[i].as_mut()
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
-            {
-                found = Some((i, start));
-                break;
-            }
-        }
-        if found.is_none() && ripe.ahead > 0 {
-            // The one that has been there the longest.
-            let mut unripe: Vec<(u64, usize)> =
-                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
-            unripe.sort_unstable();
-            found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
-        }
+        let found = self.block_with_room(len, align, ripe, fullest_first())
+            .and_then(|i| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
         if found.is_some() {
             self.free_bytes -= len;
         }
         Some(found)
+    }
+
+    /// Select without allocating or sorting under the pool lock. Equal held
+    /// counts keep the lowest index, as the previous stable sort did. Track
+    /// the oldest fallback in the same pass, without changing any free range
+    /// until the winning block is known.
+    fn block_with_room(&self, len: u64, align: u64, ripe: Ripe, fullest: bool) -> Option<usize> {
+        let mut best: Option<(usize, u64)> = None;
+        let mut oldest: Option<(u64, usize)> = None;
+        for (i, block) in self.blocks.iter().enumerate() {
+            let Some(block) = block else { continue };
+            let ready = ripe.is(block);
+            let better = ready && best.is_none_or(|(_, held)| block.held > held);
+            let fallback = ripe.ahead > 0 && best.is_none()
+                && oldest.is_none_or(|key| (block.made, i) < key);
+            if !(better || fallback) || !block.free.has_room(len, align) {
+                continue;
+            }
+            if better {
+                if !fullest { return Some(i) }
+                best = Some((i, block.held));
+            }
+            if fallback { oldest = Some((block.made, i)); }
+        }
+        best.map(|(i, _)| i).or_else(|| oldest.map(|(_, i)| i))
     }
 
     /// Whether [`Pool::cut`] can place `(len, align)` into an existing block
@@ -1728,6 +1732,160 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Kept only as a reference for placement equivalence and same-binary A/B
+    // measurements. This is the allocation path before block_with_room.
+    fn legacy_cut(pool: &mut Pool<u64>, len: u64, align: u64, ripe: Ripe, fullest: bool) -> Option<(usize, u64)> {
+        pool.rested(0);
+        let mut order: Vec<_> = (0..pool.blocks.len()).collect();
+        if fullest {
+            order.sort_by_key(|&i| std::cmp::Reverse(pool.blocks[i].as_ref().map_or(0, |b| b.held)));
+        }
+        let mut found = order.into_iter().find_map(|i| {
+            let block = pool.blocks[i].as_mut()?;
+            ripe.is(block).then_some(())?;
+            Some((i, block.free.take(len, align)?))
+        });
+        if found.is_none() && ripe.ahead > 0 {
+            let mut order: Vec<_> = pool.blocks.iter().enumerate()
+                .filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
+            order.sort_unstable();
+            found = order.into_iter().find_map(|(_, i)| Some((i, pool.blocks[i].as_mut()?.free.take(len, align)?)));
+        }
+        if found.is_some() { pool.free_bytes -= len; }
+        found
+    }
+
+    #[test]
+    fn block_selection_matches_sorted_reference_with_holes_fragmentation_and_unripe_blocks() {
+        static BUDGET: AtomicUsize = AtomicUsize::new(64);
+        let mut seed = 71u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..256 {
+            let mut source = Pool::with_budget(64, &BUDGET);
+            for i in 0..32 {
+                let id = source.add(i, BLOCK, next() % 8);
+                if next() % 7 == 0 { source.blocks[id] = None; continue; }
+                let block = source.blocks[id].as_mut().unwrap();
+                block.free = Ranges(BTreeMap::new());
+                for range in 0..16 {
+                    if next() % 3 != 0 { block.free.0.insert(range * 4096 + next() % 128, 1 + next() % 2048); }
+                }
+                // Include ties independently of free size, as resting pieces do.
+                block.held = next() % 8 * 4096;
+            }
+            for fullest in [false, true] {
+                for ripe in [Ripe::ALL, Ripe { started: 8, finished: 3, ahead: 1 }, Ripe { started: 8, finished: 0, ahead: 1 }] {
+                    let copy = || {
+                        let mut p = Pool::with_budget(64, &BUDGET);
+                        for block in &source.blocks {
+                            p.blocks.push(block.as_ref().map(|b| Block {
+                                memory: b.memory, free: Ranges(b.free.0.clone()), size: b.size,
+                                used_to: b.used_to, made: b.made, since: b.since, held: b.held,
+                            }));
+                        }
+                        p.free_bytes = p.blocks.iter().flatten().flat_map(|b| b.free.0.values()).sum();
+                        p
+                    };
+                    let (mut old, mut new) = (copy(), copy());
+                    for _ in 0..20 {
+                        let len = 1 + next() % 3072;
+                        let align = 1 << (next() % 11);
+                        let expected = legacy_cut(&mut old, len, align, ripe, fullest);
+                        new.rested(0);
+                        let actual = new.block_with_room(len, align, ripe, fullest)
+                            .and_then(|i| Some((i, new.blocks[i].as_mut()?.free.take(len, align)?)));
+                        if actual.is_some() { new.free_bytes -= len; }
+                        assert_eq!(actual, expected);
+                        assert_eq!(new.free_bytes, old.free_bytes);
+                        for (a, b) in new.blocks.iter().zip(&old.blocks) {
+                            assert_eq!(a.as_ref().map(|b| &b.free.0), b.as_ref().map(|b| &b.free.0));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "same-binary CPU allocator A/B; no GPU or title"]
+    fn pool_selection_workload_matrix() {
+        static BUDGET: AtomicUsize = AtomicUsize::new(2);
+        const PAGE: u64 = 64 << 10;
+        for count in [8usize, 64, 512] {
+            for shape in ["one-hole", "many-fit", "fragmented", "unripe"] {
+                let mut pool = Pool::with_budget(2, &BUDGET);
+                for i in 0..count {
+                    pool.add(i as u64, BLOCK, if shape == "unripe" { 1 + i as u64 } else { 0 });
+                    let block = pool.blocks[i].as_mut().unwrap();
+                    block.free = Ranges(BTreeMap::new());
+                    if shape == "many-fit" || shape == "unripe" {
+                        block.free.0.insert(0, (2 + (i * 37) % 128) as u64 * PAGE);
+                    } else if shape == "fragmented" {
+                        for j in 0..16 { block.free.0.insert(j * 4 * PAGE, if i % 8 == 0 && j == 15 { 2 * PAGE } else { PAGE }); }
+                    } else if i == 0 { block.free.0.insert(0, 2 * PAGE); }
+                    block.held = BLOCK - block.free.0.values().sum::<u64>();
+                }
+                pool.free_bytes = pool.blocks.iter().flatten().flat_map(|b| b.free.0.values()).sum();
+                let ripe = if shape == "unripe" { Ripe { started: count as u64, finished: 0, ahead: 1 } } else { Ripe::ALL };
+                let mut samples = [Vec::new(), Vec::new()];
+                for round in 0..10 {
+                    for mode in [round % 2, 1 - round % 2] {
+                        let began = std::time::Instant::now();
+                        for _ in 0..10_000 {
+                            let result = if mode == 0 { legacy_cut(&mut pool, 2 * PAGE, PAGE, ripe, true) }
+                                else { pool.cut(2 * PAGE, PAGE, 0, ripe, BLOCK).unwrap() };
+                            let (i, at) = std::hint::black_box(result).unwrap();
+                            pool.blocks[i].as_mut().unwrap().free.give(at, 2 * PAGE);
+                            pool.free_bytes += 2 * PAGE;
+                        }
+                        if round > 0 { samples[mode].push(began.elapsed().as_nanos() as f64 / 10_000.0); }
+                    }
+                }
+                for times in &mut samples { times.sort_by(f64::total_cmp); }
+                eprintln!("{shape}, {count} blocks: sorted {:.1} ns, scan {:.1} ns, {:.2}x", samples[0][4], samples[1][4], samples[0][4] / samples[1][4]);
+            }
+        }
+    }
+
+    /// CPU allocator workload only: no title or GPU allocations. Full blocks
+    /// surround a reusable range, as after sustained texture streaming.
+    #[test]
+    #[ignore = "local release performance measurement"]
+    fn pool_cut_selection_benchmark() {
+        static BUDGET: AtomicUsize = AtomicUsize::new(2);
+        const PAGE: u64 = 64 << 10;
+        for count in [8usize, 64, 512] {
+            let mut pool = Pool::with_budget(2, &BUDGET);
+            for i in 0..count {
+                let id = pool.add(i as u64, BLOCK, 0);
+                let block = pool.blocks[id].as_mut().unwrap();
+                block.free = Ranges(BTreeMap::new());
+                block.held = ((i * 37) % count) as u64 * PAGE;
+            }
+            pool.blocks[0].as_mut().unwrap().free = Ranges::new(2 * PAGE);
+            pool.free_bytes = 2 * PAGE;
+            let mut samples = Vec::new();
+            for round in 0..8 {
+                let began = std::time::Instant::now();
+                for _ in 0..20_000 {
+                    let (i, at) = std::hint::black_box(pool.cut(PAGE, PAGE, 0, Ripe::ALL, BLOCK)).unwrap().unwrap();
+                    assert_eq!(i, 0);
+                    pool.blocks[i].as_mut().unwrap().free.give(at, PAGE);
+                    pool.free_bytes += PAGE;
+                }
+                if round != 0 { samples.push(began.elapsed().as_nanos() as f64 / 20_000.0); }
+            }
+            samples.sort_by(f64::total_cmp);
+            eprintln!("pool selection: {count} blocks, median {:.1} ns/allocation, rounds={samples:?}", samples[3]);
+            assert_eq!(pool.free_bytes, 2 * PAGE);
+        }
+    }
 
     #[test]
     fn six_mib_shared_buffers_use_exact_size_heaps_only() {

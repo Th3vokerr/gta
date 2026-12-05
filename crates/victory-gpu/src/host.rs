@@ -18975,9 +18975,10 @@ mod spare {
 
 #[cfg(test)]
 mod refresh_tests {
-    use super::Batch;
+    use super::{Batch, FLUSHES};
     use crate::shadow::Shadow;
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
     use windows_sys::Win32::System::Memory::{
         CreateFileMappingW, FILE_MAP_WRITE, MEM_COMMIT, MEM_RESERVE, MapViewOfFile, PAGE_READWRITE,
         VirtualAlloc,
@@ -19094,6 +19095,158 @@ mod refresh_tests {
             batch.flush();
         }
         crate::watch::ask_once_end();
+    }
+
+    fn mask_sift_indexed(
+        dirty: &mut Vec<(usize, usize, usize)>,
+        spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)],
+        ahead: &[(usize, usize)],
+    ) {
+        use std::sync::atomic::AtomicU64;
+        const SIFT_CHUNK: usize = 64;
+        // One word per worker chunk, rather than a byte per span. Workers publish
+        // once after testing their chunk; no per-span atomic writes or shared
+        // flag cache lines within a chunk. Joining still precedes compaction.
+        let keep: Vec<AtomicU64> = (0..dirty.len().div_ceil(SIFT_CHUNK)).map(|_| AtomicU64::new(0)).collect();
+        crate::shadow::wide_each_scoped(keep.len(), 1, &|lo, hi| {
+            for word in lo..hi {
+                let first = word * SIFT_CHUNK;
+                let mut bits = 0u64;
+                for i in first..(first + SIFT_CHUNK).min(dirty.len()) {
+                    let (idx, from, to) = dirty[i];
+                    if !spans[idx].0.nothing_new_with(ahead, from, to - from) {
+                        bits |= 1 << (i - first);
+                    }
+                }
+                keep[word].store(bits, Ordering::Relaxed);
+            }
+        });
+        let all = dirty.len();
+        let mut idx = 0usize;
+        dirty.retain(|_| {
+            let keep_one = keep[idx / SIFT_CHUNK].load(Ordering::Relaxed) & (1 << (idx % SIFT_CHUNK)) != 0;
+            idx += 1;
+            keep_one
+        });
+        let skipped = (all - dirty.len()) as u64;
+        if skipped != 0 {
+            FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+        }
+    }
+    fn mask_sift_spans(
+        mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+        ahead: &[(usize, usize)],
+    ) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+        use std::sync::atomic::AtomicU64;
+        const SIFT_CHUNK: usize = 64;
+        let keep: Vec<AtomicU64> = (0..spans.len().div_ceil(SIFT_CHUNK)).map(|_| AtomicU64::new(0)).collect();
+        crate::shadow::wide_each_scoped(keep.len(), 1, &|lo, hi| {
+            for word in lo..hi {
+                let first = word * SIFT_CHUNK;
+                let mut bits = 0u64;
+                for i in first..(first + SIFT_CHUNK).min(spans.len()) {
+                    let (shadow, from, to) = &spans[i];
+                    if !shadow.nothing_new_with(ahead, *from, *to - *from) {
+                        bits |= 1 << (i - first);
+                    }
+                }
+                keep[word].store(bits, Ordering::Relaxed);
+            }
+        });
+        let all = spans.len();
+        let mut idx = 0usize;
+        spans.retain(|_| {
+            let dirty = keep[idx / SIFT_CHUNK].load(Ordering::Relaxed) & (1 << (idx % SIFT_CHUNK)) != 0;
+            idx += 1;
+            dirty
+        });
+        let skipped = (all - spans.len()) as u64;
+        if skipped != 0 {
+            FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+        }
+        spans
+    }
+
+    fn legacy_sift_indexed(dirty: &mut Vec<(usize, usize, usize)>, spans: &[(Arc<Shadow>, usize, usize)], ahead: &[(usize, usize)]) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let keep: Vec<_> = (0..dirty.len()).map(|_| AtomicBool::new(false)).collect();
+        crate::shadow::wide_each_scoped(dirty.len(), 64, &|lo, hi| {
+            for i in lo..hi {
+                let (idx, from, to) = dirty[i];
+                if !spans[idx].0.nothing_new_with(ahead, from, to - from) { keep[i].store(true, Ordering::Relaxed); }
+            }
+        });
+        let mut i = 0;
+        dirty.retain(|_| { let yes = keep[i].load(Ordering::Relaxed); i += 1; yes });
+    }
+
+    fn sift_fixture(count: usize) -> Vec<(Arc<Shadow>, usize, usize)> {
+        let source = title(count * PAGE, false);
+        let copy = memory(count * PAGE);
+        assert!(!copy.is_null());
+        (0..count).map(|i| {
+            let start = source + i * PAGE;
+            // SAFETY: a page of this test's live host allocation.
+            let data = unsafe { copy.add(i * PAGE) };
+            (Shadow::unbacked(start as u64, data, PAGE as u64, false), start, PAGE)
+        }).collect()
+    }
+
+    fn compare_sifts(ranges: &[(Arc<Shadow>, usize, usize)], stride: usize, rounds: usize) {
+        submission(ranges, 8);
+        let _one = one_submission();
+        if stride > 0 {
+            for (_, at, _) in ranges.iter().step_by(stride) {
+                // SAFETY: test-owned source; all previous refreshes are done.
+                unsafe { (*at as *mut u8).write_volatile((*at as *const u8).read_volatile().wrapping_add(1)) };
+            }
+        }
+        let asked: Vec<_> = ranges.iter().map(|r| (r.1, r.1 + r.2)).collect();
+        crate::watch::ask_once(&asked);
+        let mut ahead = Vec::new();
+        crate::watch::ahead_snapshot_into(&mut ahead);
+        let template: Vec<_> = ranges.iter().enumerate().map(|(i, r)| (i, r.1, r.1 + r.2)).collect();
+        let expected: Vec<_> = template.iter().copied().filter(|&(i, a, b)| !ranges[i].0.nothing_new_with(&ahead, a, b - a)).collect();
+        let mut samples = [Vec::new(), Vec::new()];
+        let (mut old, mut new) = (template.clone(), template.clone());
+        for round in 0..rounds.max(1) {
+            for mode in [round % 2, 1 - round % 2] {
+                let output = if mode == 0 { &mut old } else { &mut new };
+                output.clone_from(&template);
+                let began = std::time::Instant::now();
+                if mode == 0 { legacy_sift_indexed(output, ranges, &ahead); }
+                else { mask_sift_indexed(output, ranges, &ahead); }
+                if round > 2 { samples[mode].push(began.elapsed().as_nanos()); }
+                assert_eq!(*output, expected);
+            }
+        }
+        // The other caller, which owns Arc entries, must keep the same spans
+        // in the same order, including a final partial word.
+        let owned = mask_sift_spans(ranges.to_vec().into_iter().map(|(s, a, n)| (s, a, a + n)).collect(), &ahead);
+        assert_eq!(owned.iter().map(|r| (r.1, r.2)).collect::<Vec<_>>(), expected.iter().map(|r| (r.1, r.2)).collect::<Vec<_>>());
+        crate::watch::ask_once_end();
+        if rounds > 3 {
+            for times in &mut samples { times.sort_unstable(); }
+            let i = samples[0].len() / 2;
+            eprintln!("sift {} spans, stride {stride}: byte flags {} ns, word masks {} ns, {:.2}x", ranges.len(), samples[0][i], samples[1][i], samples[0][i] as f64 / samples[1][i].max(1) as f64);
+        }
+    }
+
+    #[test]
+    fn sift_word_masks_match_byte_flags_at_chunk_boundaries() {
+        let ranges = sift_fixture(513);
+        for count in [0, 1, 63, 64, 65, 127, 128, 129, 513] {
+            for stride in [0, 8, 1] { compare_sifts(&ranges[..count], stride, 1); }
+        }
+    }
+
+    #[test]
+    #[ignore = "same-binary CPU sifting A/B; synthetic write-watched memory"]
+    fn sift_indexed_ab() {
+        let ranges = sift_fixture(4096);
+        for count in [64, 512, 4096] {
+            for stride in [0, 8, 1] { compare_sifts(&ranges[..count], stride, 35); }
+        }
     }
 
     /// Time write-watched CPU refreshes on the host's submission path. The
