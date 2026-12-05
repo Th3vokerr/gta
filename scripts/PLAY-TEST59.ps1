@@ -6,16 +6,18 @@ if ((Get-Content -LiteralPath (Join-Path $LabRoot 'build-test59.status') -Raw).T
 }
 # Detailed timing is opt-in; the completed Test 56 profile is retained.
 $GpuProfile = [bool]$GpuProfile -and -not $NoGpuProfile
-# Test 59 is a native-frame measurement with the Test 50 graphics profile.
+# The CMD launcher requests DLSS FG 2x; direct PS calls can still measure native frames.
 $T58 = $true
-if ($FrameGen) { throw 'Test 59: Frame Generation kullanilamaz.' }
 if (-not $DryRun -and (Get-Process -Name memreduct -ErrorAction SilentlyContinue)) {
     throw 'Test 59: Mem Reduct kapatilmali; sureci kapatip yeniden baslatin.'
 }
 if ($KeepF1 -and (Test-Path (Join-Path $LabRoot 'nvidia-probe\victory-settings.txt'))) {
     $saved = Get-Content (Join-Path $LabRoot 'nvidia-probe\victory-settings.txt') -Raw
-    if ($saved -match '(?m)^VICTORY_MENU_FRAMEGEN=[1-9]') {
+    if (-not $FrameGen -and $saved -match '(?m)^VICTORY_MENU_FRAMEGEN=[1-9]') {
         throw 'Test 59: kayitli F1 ayarinda FG acik. Test 50 ile ayni FG-kapali profil icin -KeepF1 kullanmayin.'
+    }
+    if ($FrameGen -and ($saved -notmatch '(?m)^VICTORY_MENU_FRAMEGEN=2\s*$' -or $saved -notmatch '(?m)^VICTORY_MENU_FG_TYPE=dlss\s*$')) {
+        throw 'Test 59 FG 2x: -KeepF1 yerine hazir FG profilini kullanin.'
     }
 }
 # Test 30 = kalici oyun profili: 30 fps, dokular bozulmasin.
