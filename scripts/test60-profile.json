@@ -1,0 +1,46 @@
+{
+  "Test": 60,
+  "Engine": "JustCity",
+  "SourceCommit": "94454762fff27fc122212af75cf551e9293755ed",
+  "Status": "OFFLINE_CANDIDATE_GAME_UNVERIFIED",
+  "GameLaunched": false,
+  "GameStabilityVerified": false,
+  "GameFpsVerified": false,
+  "Picture": {
+    "Console": "series-s",
+    "InternalHeight": 720,
+    "Upscaling": "DLSS Quality",
+    "TextureQuality": "medium",
+    "FrameGeneration": 0,
+    "RayTracing": "off"
+  },
+  "Overrides": {
+    "DARNER_TEXTURE_BUDGET_MB": "1800",
+    "DARNER_TEXTURE_SOFT_MB": "1024",
+    "DARNER_MESH_REST": "Off",
+    "DARNER_FRAMEGEN": "0",
+    "DARNER_FSR_FRAMEGEN": "0",
+    "DARNER_PC_FSR": "0",
+    "DARNER_UAV_FOLD": "0",
+    "DARNER_ALIAS_TARGETS": "0",
+    "DARNER_SUBMIT_SPLIT": "0",
+    "DARNER_PRESENT_QUEUE": "0",
+    "DARNER_PAGE_BUFFERS": "4",
+    "DARNER_HOT_PAGES_MB": "768",
+    "DARNER_SMALL_CARD_HEADROOM_MB": "512",
+    "DARNER_TEXTURE_QUALITY": "medium",
+    "DARNER_HW_RT": "0",
+    "DARNER_BVH_BUILDER": "0",
+    "DARNER_PIPELINE_NOW_FIRST": "1",
+    "DARNER_PIPELINE_MOST_DROPPED": "1",
+    "DARNER_PIPELINE_QUICK_FIRST": "1",
+    "DARNER_PIPELINE_HITS_FIRST": "1",
+    "DARNER_PIPELINE_ASKED_WORKERS": "1"
+  },
+  "Notes": [
+    "No launcher is enabled until offline checks are reviewed.",
+    "Saves must be copied to isolated data, not shared for writing.",
+    "Existing Victory binary and cache remain untouched.",
+    "Reported JustCity FPS uses 32 GB RAM; no equivalent measurement exists here."
+  ]
+}
