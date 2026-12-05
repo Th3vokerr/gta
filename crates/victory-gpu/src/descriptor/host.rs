@@ -5553,7 +5553,7 @@ impl HostHeap {
     /// Dead title records only: the caller has waited for their last possible
     /// submission through host retirement. New generations in reused slots
     /// are protected by rechecking under the same lock as `mirror_inner`.
-    pub(crate) fn reclaim_released_records(&self, keys: &std::collections::HashSet<u64>) -> (usize, bool) {
+    pub(crate) fn reclaim_released_records(&self, keys: &super::ReleasedRecordSet) -> (usize, bool) {
         // The pass uses cache -> slot lock order. Holding the cache also stops
         // us forgetting the new range of a slot reused just after clearing it.
         let mut cache = match self.buffer_sweep.try_lock() {
@@ -10908,7 +10908,7 @@ void main() {
         let (new, _) = host.upload_buffer(256).expect("new upload");
         let old_key = 0x1000_0001u64;
         let new_key = 0x2000_0001u64;
-        let dead = std::collections::HashSet::from([old_key]);
+        let dead: crate::descriptor::ReleasedRecordSet = [old_key].into_iter().collect();
         for index in 0..3 {
             let _slot = heap.made.lock(index);
             heap.made.set(index, old_key);
@@ -10936,6 +10936,48 @@ void main() {
         assert_eq!(heap.reclaim_released_records(&dead), (0, true), "cache/slot lock order must not deadlock");
         drop(cache);
         heap.release(heap.id(), dynamic, 1, true);
+    }
+
+    /// Membership portion of reclaim_released_records, including the atomic
+    /// heap-key loads. No device, resource destruction or title is involved.
+    #[test]
+    #[ignore = "same-binary descriptor retirement lookup A/B"]
+    fn bench_released_record_lookup() {
+        use std::collections::HashSet;
+        use std::hash::BuildHasher;
+        use std::hint::black_box;
+        fn scan<S: BuildHasher>(records: &[AtomicU64], keys: &HashSet<u64, S>) -> u64 {
+            let mut sum = 0;
+            for (i, record) in records.iter().enumerate() {
+                let key = record.load(Ordering::Acquire);
+                if key == 0 || !keys.contains(&key) { continue; }
+                sum += i as u64 + 1;
+            }
+            sum
+        }
+        for stride in [1, 8, 64] {
+            let records: Vec<_> = (0..1 << 20).map(|i| AtomicU64::new(
+                if i % stride == 0 { (7u64 << 32) | (i as u64 + 1) } else { 0 }
+            )).collect();
+            for count in [1, 32, 1024] {
+                let values: Vec<_> = (0..count).map(|i| (7u64 << 32) | (i * 137 + 1) as u64).collect();
+                let before: HashSet<u64> = values.iter().copied().collect();
+                let after: crate::descriptor::ReleasedRecordSet = values.iter().copied().collect();
+                assert_eq!(scan(&records, &before), scan(&records, &after));
+                let mut samples = [Vec::new(), Vec::new()];
+                for round in 0..21 {
+                    for mode in [round % 2, 1 - round % 2] {
+                        let began = std::time::Instant::now();
+                        let sum = if mode == 0 { scan(black_box(&records), black_box(&before)) }
+                            else { scan(black_box(&records), black_box(&after)) };
+                        black_box(sum);
+                        if round > 3 { samples[mode].push(began.elapsed().as_nanos()); }
+                    }
+                }
+                for times in &mut samples { times.sort_unstable(); }
+                eprintln!("retired records, 1048576 slots, every {stride} nonzero, {count} dead: default {} ns, internal {} ns, {:.2}x", samples[0][8], samples[1][8], samples[0][8] as f64 / samples[1][8].max(1) as f64);
+            }
+        }
     }
 
     #[test]

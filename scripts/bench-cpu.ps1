@@ -29,6 +29,7 @@ $benchmarks = @(
     'bench_ryzen_snapshot_jobs',
     'pass_overhead',
     'bench_ryzen_slot_partitions',
+    'bench_released_record_lookup',
     'draw_zero_alloc_bench',
     'bench_send_plan_before_vs_after',
     'bench_card_record_bookkeeping_before_vs_after',

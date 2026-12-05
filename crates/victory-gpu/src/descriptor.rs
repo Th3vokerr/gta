@@ -2439,6 +2439,12 @@ fn record(handle: u64, view: View) {
 #[cfg(windows)]
 static RELEASED_RECORDS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
 
+/// Keys are our own descriptor indices/generations, not externally supplied
+/// hash keys. The reclaim pass probes this set for every nonempty heap slot,
+/// under the buffer-sweep lock; use the same internal-key hash as draw state.
+#[cfg(windows)]
+pub(crate) type ReleasedRecordSet = std::collections::HashSet<u64, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+
 /// Published only after the existing submission/fence retirement safety lag.
 /// A slot never revisited after its resource dies otherwise pins its COM
 /// resource indefinitely, even though `view_at` already rejects its record.
@@ -2456,7 +2462,7 @@ impl Drop for ReleasedRecords {
 pub(crate) fn reclaim_released_records() {
     let records = std::mem::take(&mut *RELEASED_RECORDS.lock().unwrap_or_else(|e| e.into_inner()));
     if records.is_empty() { return; }
-    let keys: std::collections::HashSet<u64> = records.iter().copied().collect();
+    let keys: ReleasedRecordSet = records.iter().copied().collect();
     let (mut released, mut busy) = (0usize, false);
     {
         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());

@@ -79,10 +79,39 @@ It reduces scratch storage by up to 8 times and publishes once per chunk;
 the parallel join still finishes before stable compaction. All-clean,
 partly dirty, all-dirty and partial final chunks are compared with both
 the original byte flags and a sequential reference. The boundary correctness
-test passed, but the timing experiment regressed large dirty workloads by
-about 6-7 percent, with only marginal gains in other cases. Both production
+test passed, but the first timing experiment regressed large dirty workloads
+by about 6-7 percent. A repeat was mostly near parity with some small gains;
+there is no dependable improvement across runs. Both production
 functions were restored byte for byte. The mask implementation remains
 test-only to preserve a reproducible record of the rejected experiment.
+
+## Descriptor retirement lookups
+
+`host.rs` calls `descriptor::reclaim_released_records` in its once-per-second
+sweep. Each heap then scans its atomic record keys while holding its buffer
+sweep lock. Previously every nonempty slot used the default general-purpose
+hash to query the set of dead descriptor generations. These keys are internal
+index/generation pairs, so `ReleasedRecordSet` now uses the existing
+`AddressHash` used for internal draw-state keys. Equality checks, slot locks,
+generation rechecks, retirement boundaries and busy-slot retries are unchanged.
+This improves the lookup part, not GPU resource destruction or every frame.
+
+The integrated release benchmark alternates both sets over 1,048,576 atomic
+slots, verifies the same matching-slot checksum, and takes 17 measured rounds:
+
+| Nonempty slots | Dead keys | Default scan | Internal-key scan | Ratio |
+|---|---:|---:|---:|---:|
+| All | 1 | 5.941 ms | 1.214 ms | 4.89x |
+| All | 32 | 6.751 ms | 1.943 ms | 3.47x |
+| All | 1024 | 6.753 ms | 1.982 ms | 3.41x |
+| One in 8 | 32 | 0.955 ms | 0.458 ms | 2.09x |
+| One in 64 | 32 | 0.473 ms | 0.326 ms | 1.45x |
+
+An independently compiled prototype also improved every case, including
+3.48-4.57x for dense slots, while a release compile was running. The table
+above uses the integrated benchmark with no compiler running. Neither set
+of timings is a live-game profile or evidence that this is the principal
+remaining FPS bottleneck.
 
 ## Repeat measurements
 
@@ -114,8 +143,21 @@ passed before the initial upload. Performance changes require their own
 correctness checks and repeated measurements before being reported as verified.
 The allocator suite subsequently passed 37 tests (5 ignored), including
 the new 30,720-allocation reference comparison. Buffer refresh consistency
-and mask boundary checks passed. The ten selected CPU benchmarks completed
+and mask boundary checks passed. The eleven selected CPU benchmarks completed
 in separate processes, including a Windows PowerShell 5 run of the runner.
+
+The final GPU library suite passed **1,164 tests, 0 failed, 71 ignored**.
+One earlier run failed the existing PSO-switching test because the installed
+Windows SDK 19041 compiler cannot compile its `cs_6_6` fixture. Supplying the
+already-installed modern compiler DLLs with a separate local PC `dxc.exe`
+resolved that failure, including on the pre-change test binary. Set
+`VICTORY_PC_DXC` to an SM 6.6-capable PC command-line compiler when reproducing
+the suite; `VICTORY_DXC` names the runtime compiler DLL or its directory.
+No SDK installation was modified or downloaded.
+
+The separate shader structurisation benchmark measured 25.550 us unmasked,
+12.932 us with short masked runs, and 51.546 us with long masked runs per
+synthetic program. These are baselines; no shader-translator speedup is claimed.
 
 The Test 58 tail also reports 5,714 MiB of host copies, 5,144 MiB classified
 as Arc-held window backing, and only 375 MiB of free physical memory. This
