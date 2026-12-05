@@ -1482,6 +1482,14 @@ pub(crate) fn note_device_error(error: &windows::core::Error, operation: &str) -
     if !terminal_device_error(error.code().0) { return false; }
     if DEVICE_FAILURE.set(DeviceFailure { code: error.code().0, operation: operation.to_owned() }).is_ok() {
         tracing::error!(error = %error, operation, "GPU device lost: allocation fallbacks stopped; first failure preserved");
+        // This query does not take allocation/submission locks. Preserve the
+        // removal reason even when the title subsequently loops on uploads
+        // and never reaches the usual relay/present failure reporter.
+        if let Some(host) = host_made() {
+            // SAFETY: a read-only query of the host device, also after loss.
+            let reason = unsafe { host.device.GetDeviceRemovedReason() };
+            tracing::error!(reason = ?reason, "first allocation failure: device removal reason");
+        }
     }
     true
 }
@@ -1492,6 +1500,35 @@ fn terminal_device_error(code: i32) -> bool {
 
 #[cfg(test)]
 mod terminal_device_error_tests {
+    /// The latch is process-wide: deliberately poison only an isolated
+    /// synthetic test process, never a device running a title or the suite.
+    #[test]
+    #[ignore = "isolated process: simulates device loss; no real GPU reset"]
+    fn a_lost_device_does_not_retry_upload_or_shared_allocations() {
+        use super::*;
+        let host = host().expect("requires a host D3D12 device");
+        let error = windows::core::Error::from_hresult(windows::core::HRESULT(0x887a_0005u32 as i32));
+        let made: [u64; 6] = std::array::from_fn(|i| MADE[i].load(Ordering::Relaxed));
+        assert!(note_device_error(&error, "synthetic allocation failure guard check"));
+        for _ in 0..1024 {
+            assert!(host.upload_buffer(256 << 10).is_none());
+            assert!(host.upload_buffer_own(256 << 10).is_none());
+            let refused = host.try_upload_buffer_own(256 << 10).err().expect("must preserve the first error");
+            assert_eq!(refused.code(), error.code());
+            assert!(host.shared_buffer(256 << 10).is_none());
+            assert!(host.shared_buffer_now(256 << 10).is_none());
+            assert!(host.shared_buffer_own(256 << 10).is_none());
+            assert!(host.upload_buffer_maybe_wb(256 << 10, true).is_none());
+            assert!(host.writeback_upload_buffer(256 << 10).is_err());
+            assert!(host.read_back_buffer(256 << 10).is_none());
+            assert!(host.mapped_card_buffer(256 << 10, false).is_none());
+            assert!(host.uav_buffer(256 << 10).is_none());
+            assert!(host.uav_buffer_now(256 << 10).is_none());
+        }
+        let after: [u64; 6] = std::array::from_fn(|i| MADE[i].load(Ordering::Relaxed));
+        assert_eq!(after, made, "no backing allocation may be attempted after device loss");
+    }
+
     #[test]
     fn lost_device_is_terminal_but_memory_pressure_and_unsupported_allocations_can_fall_back() {
         for code in [0x887a_0005u32, 0x887a_0006, 0x887a_0007, 0x887a_0020] {
@@ -15027,6 +15064,7 @@ impl Host {
     /// `LARGEST` are kept, up to `KEPT_BYTES` in all, and one nobody holds
     /// makes room for a new size when the pool is full.
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        if device_is_lost() { return None; }
         /// Buffers up to this size are kept: up to 16 MiB rounded up to a
         /// power of two from 64 KiB, larger ones to a multiple of 8 MiB.
         const LARGEST: u64 = 256 << 20;
@@ -15138,6 +15176,7 @@ impl Host {
     /// run out first. With 15.7 GB of RAM, 368 buffers of 256 KiB were refused in 4 s at
     /// world load and the run ended there (#944).
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if device_is_lost() { return None; }
         // (cut from a block, if it is small enough: `crate::pool::cpu_buffer`)
         if let Some(cut) = crate::pool::cpu_buffer(&self.device, crate::pool::CpuBuffer::Upload, size) {
             return Some(cut);
@@ -15147,17 +15186,25 @@ impl Host {
 
     /// [`Host::upload_buffer`] as an allocation of its own.
     pub(crate) fn upload_buffer_own(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if device_is_lost() { return None; }
         self.try_upload_buffer_own(size)
             .inspect_err(|e| Self::report_upload_error(size, e))
             .ok()
     }
 
     pub(crate) fn report_upload_error(size: u64, error: &windows::core::Error) {
+        // Test 59's removed device generated thousands of 256 KiB upload
+        // warnings after shared allocations stopped. It cannot be repaired
+        // by another upload allocation; the first failure is already logged.
+        if note_device_error(error, "creating upload buffer backing") { return; }
         crate::residency::allocation_error(error);
         tracing::warn!(%error, size, "no upload buffer");
     }
 
     pub(crate) fn try_upload_buffer_own(&self, size: u64) -> windows::core::Result<(ID3D12Resource, *mut u8)> {
+        if let Some(failure) = DEVICE_FAILURE.get() {
+            return Err(windows::core::Error::from_hresult(windows::core::HRESULT(failure.code)));
+        }
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let (made, freed) = make_or_free_and_retry(|| self.make_upload_buffer(size), free_all_spares);
@@ -15252,6 +15299,9 @@ impl Host {
     /// CPU-cached (`WRITE_BACK`, `L0`) GPU buffer in `COMMON` state; returns
     /// the raw error so [`Host::upload_buffer_maybe_wb`] can fall back cleanly.
     pub(crate) fn writeback_upload_buffer(&self, size: u64) -> windows::core::Result<(ID3D12Resource, *mut u8)> {
+        if let Some(failure) = DEVICE_FAILURE.get() {
+            return Err(windows::core::Error::from_hresult(windows::core::HRESULT(failure.code)));
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -15312,6 +15362,7 @@ impl Host {
     /// Allocates a write-back `L0` buffer when `wb` is requested and supported,
     /// otherwise falls back to [`Host::upload_buffer`]. Returns `(buffer, ptr, is_wb)`.
     pub(crate) fn upload_buffer_maybe_wb(&self, size: u64, wb: bool) -> Option<(ID3D12Resource, *mut u8, bool)> {
+        if device_is_lost() { return None; }
         use windows::Win32::Foundation::{E_INVALIDARG, E_NOTIMPL};
         static WB_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
         if wb && WB_OK.load(Ordering::Relaxed) {
@@ -18153,6 +18204,7 @@ impl Host {
 
     /// [`Host::shared_buffer_now`] as an allocation of its own.
     pub(crate) fn shared_buffer_own(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if device_is_lost() { return None; }
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -18242,6 +18294,7 @@ impl Host {
     /// (with `written`) may write. The CPU should only write it: a read of the
     /// mapping crosses the bus a few bytes at a time.
     pub(crate) fn mapped_card_buffer(&self, size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> {
+        if device_is_lost() { return None; }
         if !self.mapped_card_memory() {
             return None;
         }
@@ -18316,6 +18369,7 @@ impl Host {
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        if device_is_lost() { return None; }
         // (one made ahead, if title buffers already want card copies and one is in store)
         if size == crate::ahead::SIZE
             && let Some(made) = crate::ahead::card_if_ready()
@@ -18327,6 +18381,7 @@ impl Host {
 
     /// [`Host::uav_buffer`], made now.
     pub(crate) fn uav_buffer_now(&self, size: u64) -> Option<ID3D12Resource> {
+        if device_is_lost() { return None; }
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
