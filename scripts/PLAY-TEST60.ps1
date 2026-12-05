@@ -1,10 +1,16 @@
 param([Parameter(Mandatory=$true)][string]$LabRoot, [switch]$DryRun)
 $ErrorActionPreference = 'Stop'
+function Get-PortableSha256([string]$Path) {
+    $algorithm = [Security.Cryptography.SHA256]::Create()
+    $stream = [IO.File]::OpenRead($Path)
+    try { return [BitConverter]::ToString($algorithm.ComputeHash($stream)).Replace('-','') }
+    finally { $stream.Dispose(); $algorithm.Dispose() }
+}
 $lab = (Resolve-Path -LiteralPath $LabRoot).Path
 $state = (Get-Content (Join-Path $lab 'build-test60.status') -Raw).Trim()
 if ($state -ne 'SUCCESS' -and -not ($DryRun -and $state -eq 'VERIFYING')) { throw "Test60 hazir degil: $state" }
 $exe = Join-Path $lab 'justcity-target\release\darner.exe'
-$hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+$hash = (Get-PortableSha256 $exe)
 if ($hash -ne (Get-Content (Join-Path $lab 'test60-binary.sha256') -Raw).Trim()) { throw 'Test60 SHA256 uyusmuyor' }
 $homeDir = Join-Path $lab 'justcity-home'
 $settings = Get-Content (Join-Path $homeDir 'justcity-settings.txt') -Raw

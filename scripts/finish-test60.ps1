@@ -1,5 +1,11 @@
-param([Parameter(Mandatory=$true)][string]$LabRoot)
+param([Parameter(Mandatory=$true)][string]$LabRoot, [switch]$SkipBuild)
 $ErrorActionPreference = 'Stop'
+function Get-PortableSha256([string]$Path) {
+    $algorithm = [Security.Cryptography.SHA256]::Create()
+    $stream = [IO.File]::OpenRead($Path)
+    try { return [BitConverter]::ToString($algorithm.ComputeHash($stream)).Replace('-','') }
+    finally { $stream.Dispose(); $algorithm.Dispose() }
+}
 function Invoke-Native([string]$File,[string[]]$ArgumentList,[string]$Log) {
     $before = $ErrorActionPreference
     try { $ErrorActionPreference='Continue'; & $File @ArgumentList *> $Log; return [int]$LASTEXITCODE }
@@ -7,15 +13,19 @@ function Invoke-Native([string]$File,[string[]]$ArgumentList,[string]$Log) {
 }
 $status = Join-Path $LabRoot 'build-test60.status'
 try {
+    if (-not $SkipBuild) {
     'BUILDING' | Set-Content $status
     $code = Invoke-Native (Join-Path $LabRoot 'CARGO-JUSTCITY.cmd') @('build','--release','-p','darner','--locked','--offline') (Join-Path $LabRoot 'build-test60.log')
     if ($code -ne 0) { throw "Release derlemesi kaldi: $code" }
+    } else {
+        if ((Get-Content (Join-Path $LabRoot 'build-test60.log') -Raw) -notmatch 'Finished.*release.*profile') { throw 'Tamamlanmis derleme yok' }
+    }
     'VERIFYING' | Set-Content $status
     $exe = Join-Path $LabRoot 'justcity-target\release\darner.exe'
-    $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+    $hash = (Get-PortableSha256 $exe)
     if ($hash -eq 'A47954C99BBD3D82C9862B52FE36205CF355402590217809B0D7065AF93F3555') { throw 'Eski baseline ikilisi kalmis' }
     foreach ($pair in @(@('review\upstream-nov30\target-opt\release\victory.exe','A85FBCC499EDCD8749B5E22B879D7254C5124301962805E1701519ACAAA8EF47'),@('bench-target\release\victory.exe','168039A36F38ECC5007974072E35FF053E75519DC24632693F10F5E71E821B0A'))) {
-        if ((Get-FileHash (Join-Path $LabRoot $pair[0]) -Algorithm SHA256).Hash -ne $pair[1]) { throw 'Korunan eski ikili degismis' }
+        if ((Get-PortableSha256 (Join-Path $LabRoot $pair[0])) -ne $pair[1]) { throw 'Korunan eski ikili degismis' }
     }
     Get-ChildItem Env:DARNER_* | ForEach-Object { Remove-Item "Env:$($_.Name)" }
     $env:DARNER_HOME = Join-Path $LabRoot 'justcity-home'
