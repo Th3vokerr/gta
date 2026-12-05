@@ -9922,6 +9922,7 @@ fn made_window(start: u64, len: u64, canonical: Option<(u64, u64)>) -> Option<Ar
                 return Some(shadow);
             }
             Err(e) => {
+                if crate::host::note_device_error(&e, "creating sparse window backing") { return None; }
                 static REFUSED: AtomicU64 = AtomicU64::new(0);
                 let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
                 if n <= 8 || n.is_power_of_two() {

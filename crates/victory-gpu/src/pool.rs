@@ -1636,6 +1636,7 @@ pub(crate) static CUT_BUFFERS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2]
 /// `None`: not pooled (switched off, or outside [`cpu_buffer_geometry`]) or the
 /// host refused; the caller makes an allocation of its own then.
 pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    if crate::host::device_is_lost() { return None; }
     if !buffers_on() {
         return None;
     }
@@ -1702,13 +1703,20 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
     let placed = unsafe { device.CreatePlacedResource(&heap, piece.start, &desc, state, None, &mut made) };
+    if let Err(error) = &placed {
+        crate::host::note_device_error(error, "placing pooled CPU buffer");
+    }
     let Some(made) = placed.ok().and(made) else {
         lock(pool).give(piece, now());
         return None;
     };
     let mut data = std::ptr::null_mut();
     // SAFETY: the whole of a CPU-visible buffer.
-    if unsafe { made.Map(0, None, Some(&mut data)) }.is_err() || data.is_null() {
+    let mapped = unsafe { made.Map(0, None, Some(&mut data)) };
+    if let Err(error) = &mapped {
+        crate::host::note_device_error(error, "mapping pooled CPU buffer");
+    }
+    if mapped.is_err() || data.is_null() {
         lock(pool).give(piece, now());
         return None;
     }

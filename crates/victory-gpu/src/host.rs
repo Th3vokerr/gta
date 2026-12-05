@@ -1438,6 +1438,9 @@ pub fn on_failure(report: fn(&str) -> !) {
 /// diagnostics build names the command).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     let mut text = what.to_string();
+    if let Some(first) = DEVICE_FAILURE.get() {
+        text.push_str(&format!("; first device failure: {} ({:#010x})", first.operation, first.code as u32));
+    }
     if let Some(host) = host() {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
@@ -1459,6 +1462,44 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     match ON_FAILURE.get() {
         Some(report) => report(&text),
         None => std::process::abort(),
+    }
+}
+
+struct DeviceFailure {
+    code: i32,
+    operation: String,
+}
+
+static DEVICE_FAILURE: OnceLock<DeviceFailure> = OnceLock::new();
+
+pub(crate) fn device_is_lost() -> bool { DEVICE_FAILURE.get().is_some() }
+
+/// A lost device cannot recover through a smaller or CPU-visible allocation.
+/// Latch the first operation and stop fallback creation. Allocation callers
+/// may hold Shadow/descriptor locks: the existing relay/present failure path
+/// reports DRED after they return, rather than deadlocking on those locks here.
+pub(crate) fn note_device_error(error: &windows::core::Error, operation: &str) -> bool {
+    if !terminal_device_error(error.code().0) { return false; }
+    if DEVICE_FAILURE.set(DeviceFailure { code: error.code().0, operation: operation.to_owned() }).is_ok() {
+        tracing::error!(error = %error, operation, "GPU device lost: allocation fallbacks stopped; first failure preserved");
+    }
+    true
+}
+
+fn terminal_device_error(code: i32) -> bool {
+    matches!(code as u32, 0x887a_0005 | 0x887a_0006 | 0x887a_0007 | 0x887a_0020)
+}
+
+#[cfg(test)]
+mod terminal_device_error_tests {
+    #[test]
+    fn lost_device_is_terminal_but_memory_pressure_and_unsupported_allocations_can_fall_back() {
+        for code in [0x887a_0005u32, 0x887a_0006, 0x887a_0007, 0x887a_0020] {
+            assert!(super::terminal_device_error(code as i32));
+        }
+        for code in [0u32, 0x8007_000e, 0x8007_0057, 0x887a_0004, 0x8000_4001] {
+            assert!(!super::terminal_device_error(code as i32));
+        }
     }
 }
 
@@ -3144,7 +3185,7 @@ pub(crate) fn dred_any() -> bool {
 pub(crate) fn dred_faults() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "faults")
+        std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "faults")
     })
 }
 
@@ -15879,6 +15920,30 @@ mod present_aside {
 /// engine frame.
 pub const BUFFERS: u32 = 8;
 
+/// DXGI can still be using a back buffer after the fence for the list that
+/// drew it: Present itself queues work after that fence. Before ResizeBuffers
+/// releases those resources, wait for a new marker after the last Present.
+/// The caller has joined the present thread and holds the presenter lock.
+/// This is a resize-only wait, not a wait on every frame.
+fn wait_present_queue(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
+    let wait = || -> windows::core::Result<()> {
+        // SAFETY: a fresh fence cannot collide with any submission counter.
+        // A null event makes SetEventOnCompletion wait synchronously.
+        unsafe {
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            queue.Signal(&fence, 1)?;
+            fence.SetEventOnCompletion(1, HANDLE::default())?;
+            if !fence_reached(fence.GetCompletedValue(), 1) {
+                fail(format_args!("present queue was removed while waiting to resize"));
+            }
+        }
+        Ok(())
+    };
+    if let Err(e) = wait() {
+        fail(format_args!("could not drain the present queue before resizing: {e}"));
+    }
+}
+
 /// The swap chain and whether making or resizing it may be tried now: a
 /// desktop can become presentable again, and DXGI calls during an outage
 /// are throttled to one a second.
@@ -16887,29 +16952,16 @@ impl Host {
         if present_aside::on() && present_aside::wait() {
             p.presents_tearing = false;
         }
-        if planes.is_some() && p.composer.as_ref().is_none_or(|c| c.format() != format) {
-            let made = if composer_aside_on() {
-                let Some(made) = composer_aside(format) else {
-                    drop(presentation);
-                    return self.present_planes(texture, state_u32, None, frame, video);
-                };
-                made
-            } else {
-                crate::compose::Composer::new(self, format).map_err(|e| e.to_string())
-            };
-            match made {
-                Ok(c) => p.composer = Some(c),
-                Err(e) => {
-                    tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
-                    // The mutex goes back first: the fallback present locks it again.
-                    drop(presentation);
-                    return self.present_planes(texture, state_u32, None, frame, video);
-                }
-            }
-        }
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            // Settling title flights does not cover DXGI's later Present.
+            // Both queues must finish before old stand-ins or back buffers
+            // are released when a dedicated present queue is in use.
+            wait_present_queue(&self.device, &self.queue);
+            if let Some(own) = &p.own {
+                wait_present_queue(&self.device, &own.queue);
+            }
             crate::streamline::resizing();
             crate::streamline::fsr::resizing();
             let resized = retry.attempt(Instant::now(), || {
@@ -16940,8 +16992,20 @@ impl Host {
                 }
             }
         }
+        // Replace a compositor only after its previous GPU work has landed.
+        // Creating one before ResizeBuffers also immediately discarded it
+        // again on format changes, compiling the same pipeline twice.
         if planes.is_some() && p.composer.is_none() {
-            match crate::compose::Composer::new(self, format) {
+            let made = if composer_aside_on() {
+                let Some(made) = composer_aside(format) else {
+                    drop(presentation);
+                    return self.present_planes(texture, state_u32, None, frame, video);
+                };
+                made
+            } else {
+                crate::compose::Composer::new(self, format).map_err(|e| e.to_string())
+            };
+            match made {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made after resize; showing base plane only");
@@ -17781,6 +17845,8 @@ mod packed_present_tests {
             ("R9G9B9E5_SHAREDEXP", &rgb9e5_plane, DXGI_FORMAT_R16G16B16A16_FLOAT),
         ]
         .into_iter()
+        .cycle()
+        .take(50)
         .enumerate()
         {
             let (shown, seen) = present_seen::present(host, texture, state, 100 + frame as u64);
@@ -17824,7 +17890,8 @@ mod packed_present_tests {
                 checked += 1;
             }
         }
-        eprintln!("checked {checked} RGBA8 or FP16 pixels across five swap chain frames");
+        assert_eq!(host.log_messages(), None, "present/resize validation errors");
+        eprintln!("checked {checked} RGBA8 or FP16 pixels across fifty swap chain frames");
     }
 }
 
@@ -18048,6 +18115,7 @@ impl Host {
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if device_is_lost() { return None; }
         // (one made ahead, if it is of that size and one is in store: `crate::ahead`)
         if size == crate::ahead::SIZE
             && let Some(made) = crate::ahead::shared()
@@ -18058,16 +18126,24 @@ impl Host {
     }
 
     pub(crate) fn paged_window(&self, backed: &[bool]) -> windows::core::Result<crate::paged::Paged> {
+        if let Some(failure) = DEVICE_FAILURE.get() {
+            return Err(windows::core::Error::from_hresult(windows::core::HRESULT(failure.code)));
+        }
         if !self.discrete_nvidia() {
             return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_NOTIMPL));
         }
         // The new resource has not been published. These tile mappings are
         // queued before any list can name it; existing resources are untouched.
-        crate::paged::Paged::new(&self.device, &self.queue, backed)
+        let made = crate::paged::Paged::new(&self.device, &self.queue, backed);
+        if let Err(error) = &made {
+            note_device_error(error, "creating sparse window backing");
+        }
+        made
     }
 
     /// [`Host::shared_buffer`], made now.
     pub(crate) fn shared_buffer_now(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if device_is_lost() { return None; }
         // (cut from a block, if it is small enough: `crate::pool::cpu_buffer`)
         if let Some(cut) = crate::pool::cpu_buffer(&self.device, crate::pool::CpuBuffer::Shared, size) {
             return Some(cut);
@@ -18132,6 +18208,7 @@ impl Host {
                 Some((buffer, data.cast()))
             }
             Err(e) => {
+                if note_device_error(&e, "creating shared buffer backing") { return None; }
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
             }
